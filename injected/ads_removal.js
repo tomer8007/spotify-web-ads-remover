@@ -40,7 +40,8 @@ window.fetch = function(url, init)
             clientToken = init.headers["client-token"];
 
         var request = JSON.parse(init.body);
-        if (request["state_ref"]["state_id"].includes("future_"))
+        var requestedStateRef = structuredClone(request["state_ref"]);
+        if (requestedStateRef["state_id"].includes("future_"))
         {
             console.log("SpotiAds: Changing Spotify's states request to reflect future state machine");
 
@@ -58,7 +59,7 @@ window.fetch = function(url, init)
         return originalFetch.call(window, fetchArguments.url, fetchArguments.init).then(function(response)
         {
             // TODO: what do we do  on 429 here?
-            var modifiedResponse = onStatesFetchResponseReceived(url, init, response);
+            var modifiedResponse = onStatesFetchResponseReceived(url, init, response, requestedStateRef);
             return modifiedResponse;
         });
 
@@ -217,7 +218,7 @@ wsHook.after = function(messageEvent, url)
     return statesManipuationQueue.enqueue(promise, messageEvent);
 }
 
-function onStatesFetchResponseReceived(url, init, responseBody)
+function onStatesFetchResponseReceived(url, init, responseBody, requestedStateRef)
 {
     var requestBody = init.body;
     var request = JSON.parse(requestBody);
@@ -243,7 +244,7 @@ function onStatesFetchResponseReceived(url, init, responseBody)
                 var currentStateIndex = updatedStateRef["state_index"];
                 var debug_source = request["debug_source"];
     
-                data["state_machine"] = await manipulateStateMachine(stateMachine, currentStateIndex, false, debug_source);
+                data["state_machine"] = await manipulateStateMachine(stateMachine, currentStateIndex, false, debug_source, requestedStateRef);
 
                 // if (debug_source == "modify_current_state")
                 // {
@@ -282,7 +283,7 @@ function onStatesFetchResponseReceived(url, init, responseBody)
                         // TODO: it's possible that data["commands"][key]["prev_state_ref"] will be different that the current state machine, states will be rejected,
                         //       which will cause Spotify to request /state_conflict. see _rejectState(). Is it our fault?
 
-                        data["commands"][key]["state_machine"] = await manipulateStateMachine(stateMachine, currentStateIndex, true, "state_conflict_replace_state_command");
+                        data["commands"][key]["state_machine"] = await manipulateStateMachine(stateMachine, currentStateIndex, true, "state_conflict_replace_state_command", requestedStateRef);
             
                     }                    
                 }
@@ -307,7 +308,7 @@ function onStatesFetchResponseReceived(url, init, responseBody)
     return responseBody;
 }
 
-async function manipulateStateMachine(stateMachine, startingStateIndex, isReplacingState, debug_source="")
+async function manipulateStateMachine(stateMachine, startingStateIndex, isReplacingState, debug_source="", requestedStateRef)
 {
     var didRequestFutureStates = false;
 
@@ -476,6 +477,17 @@ async function manipulateStateMachine(stateMachine, startingStateIndex, isReplac
 
     stateMachine = tryToRemoveAdTracks(stateMachine);
 
+    if (requestedStateRef != null)
+    {
+        var manipulatedStateId = stateMachine["states"][startingStateIndex]["state_id"];
+        var requestedStateId = requestedStateRef["state_id"];
+        if (manipulatedStateId != requestedStateId)
+        {
+            //console.log("Changing state_id to " + requestedStateId + " instead of " + manipulatedStateId);
+            stateMachine["states"][startingStateIndex]["state_id"] = requestedStateId;
+        }
+    }
+
     currentTracks = stateMachine["tracks"];
 
     if (didRequestFutureStates)
@@ -486,6 +498,52 @@ async function manipulateStateMachine(stateMachine, startingStateIndex, isReplac
     }
 
     return stateMachine;
+}
+
+// Example use:
+// var stateAfterCurrent = stateMachine["states"][stateMachine["states"][startingStateIndex]["transitions"]["advance"]["state_index"]];
+
+// if ((stateAfterCurrent["transitions"]["advance"] == null && stateAfterCurrent["disallow_seeking"] == true) && !isAd(stateAfterCurrent, stateMachine))
+// {
+//     console.log(stateMachine);
+//     debugger;
+//     var [fixedState, fixedStateMachine] = await fetchAndFixStateWithNoTransitionsFromFuture(stateMachine, stateAfterCurrent);
+//     stateMachine = fixedStateMachine;
+// }
+async function fetchAndFixStateWithNoTransitionsFromFuture(stateMachine, stateMachineWithoutTransitions)
+{
+    var originalNextStateId = stateMachineWithoutTransitions["state_id"];
+
+    var [futureStateMachine, stateRef] = await getStates(stateMachine["state_machine_id"], stateMachineWithoutTransitions["state_id"]);
+    if (futureStateMachine != null)
+    {
+        var newState = futureStateMachine["states"][stateRef["state_index"]];
+
+        var nextTrackName = futureStateMachine["tracks"][newState["track"]]["metadata"]["name"];
+        console.log("SpotiAds: after the ad we have track '" + nextTrackName + "'.");
+
+        
+        // Fix the new state to be suitable for replacing in the currenet state machine.
+        console.log("Spotiads: Inserting fixed track with transitions from future state machine");
+        var [fixedState, fixedStateMachine] = fixStateForOldStateMachine(newState, futureStateMachine, originalNextStateId, stateMachine);
+
+        for (var i = 0; i < stateMachine["states"].length; i++)
+        {
+            var state = stateMachine["states"][i];
+            if (state["state_id"] == originalNextStateId)
+            {
+                // Replace the original state with the fixed state from the future state machine
+                fixedStateMachine["states"][i] = fixedState
+            }
+        }
+    }
+    else
+    {
+        debugger;
+    }
+        
+    return [fixedState, fixedStateMachine];
+    
 }
 
 async function getNextAdFreeStateFromFutureStateMachine(stateMachine, nextState)
