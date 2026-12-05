@@ -23,7 +23,8 @@ startObserving();
 document.dispatchEvent(new CustomEvent('updateCounter', {detail: 0}));
 
 var statesManipuationQueue = new PromiseQueue();
-
+var lastRequestedStateRef = {};
+var lastReceivedStateMachine = {};
 
 //
 // Hook the fetch() function.
@@ -40,7 +41,18 @@ window.fetch = function(url, init)
             clientToken = init.headers["client-token"];
 
         var request = JSON.parse(init.body);
+
+        if (url.includes("state_conflict"))
+        {
+            // This happens when trying to replace a state, in the following Spotify flow:
+            // if (!this._isCurrentStateRef(t.prev_state_ref))
+            //  this._rejectState(y);
+            debugger;
+        }
+
         var requestedStateRef = structuredClone(request["state_ref"]);
+        lastRequestedStateRef = structuredClone(requestedStateRef);
+
         if (requestedStateRef["state_id"].includes("future_"))
         {
             console.log("SpotiAds: Changing Spotify's states request to reflect future state machine");
@@ -166,6 +178,16 @@ wsHook.after = function(messageEvent, url)
                     // TODO: it's possible that payload["prev_state_ref"] will be different that the current state machine, states will be rejected,
                     //       which will cause Spotify to request /state_conflict. see _rejectState(). Is it our fault?
 
+                    if (lastRequestedStateRef && payload["prev_state_ref"]["state_id"] != lastRequestedStateRef["state_id"])
+                    {
+                        debugger;
+                        // Satisfy Spotify's flow in _replaceState (to not get state reject):
+                        // if (!this._isCurrentStateRef(t.prev_state_ref))
+                        console.log("SpotiAds: Changing prev_state_ref from " + payload["prev_state_ref"]["state_id"] + " to " + lastRequestedStateRef["state_id"] + " (websocket)");
+                        payload["prev_state_ref"]["state_id"] = lastRequestedStateRef["state_id"];
+                        payload["prev_state_ref"]["state_machine_id"] = lastReceivedStateMachine["state_machine_id"];
+                    }
+
                     payload["state_machine"] = await manipulateStateMachine(stateMachine, currentStateIndex, true, "web_socket_replace_state");
                     data.payloads[i] = payload;
 
@@ -273,6 +295,7 @@ function onStatesFetchResponseReceived(url, init, responseBody, requestedStateRe
                 console.log("SpotiAds: We see /state_conflict. rejected_state_refs: " + rejectedStatesString + ", current state_machine_id: " + stateRef["state_machine_id"]);
                 for (var key of Object.keys(commands))
                 {
+                    var payload = data["commands"][key];
                     var stateMachine = data["commands"][key]["state_machine"];           
                     var currentStateIndex = data["commands"][key]["state_ref"]["state_index"];
                     var commandType = data["commands"][key]["type"];
@@ -282,6 +305,16 @@ function onStatesFetchResponseReceived(url, init, responseBody, requestedStateRe
 
                         // TODO: it's possible that data["commands"][key]["prev_state_ref"] will be different that the current state machine, states will be rejected,
                         //       which will cause Spotify to request /state_conflict. see _rejectState(). Is it our fault?
+
+                        if (lastRequestedStateRef && payload["prev_state_ref"]["state_id"] != requestedStateRef["state_id"])
+                        {
+                            // Satisfy Spotify's flow in _replaceState (to not get state reject):
+                            // if (!this._isCurrentStateRef(t.prev_state_ref))
+                            debugger;
+                            console.log("SpotiAds: Changing prev_state_ref from " + payload["prev_state_ref"]["state_id"] + " to " + requestedStateRef["state_id"] + " (state_conflict)");
+                            data["commands"][key]["prev_state_ref"]["state_id"] = requestedStateRef["state_id"];
+                            data["commands"][key]["prev_state_ref"]["state_machine_id"] = requestedStateRef["state_machine_id"];
+                        }
 
                         data["commands"][key]["state_machine"] = await manipulateStateMachine(stateMachine, currentStateIndex, true, "state_conflict_replace_state_command", requestedStateRef);
             
@@ -483,10 +516,15 @@ async function manipulateStateMachine(stateMachine, startingStateIndex, isReplac
         var requestedStateId = requestedStateRef["state_id"];
         if (manipulatedStateId != requestedStateId)
         {
-            //console.log("Changing state_id to " + requestedStateId + " instead of " + manipulatedStateId);
+            // We need to satisfy Spotify's check that the requested state_id equals to the returned state_id (in _handleStateUpdateResponse):
+            // return (null == s ? void 0 : s.state_id) !== (null == t ? void 0 : t.state_id) || (a.setStateMachine(i),
+            console.log("SpotiAds: Changing state_id to " + requestedStateId + " instead of " + manipulatedStateId + " (end of manipulateStateMachine)");
             stateMachine["states"][startingStateIndex]["state_id"] = requestedStateId;
         }
     }
+
+    if (debug_source != "track_data_finalized")
+        lastReceivedStateMachine = stateMachine;
 
     currentTracks = stateMachine["tracks"];
 
@@ -592,10 +630,16 @@ async function getNextAdFreeStateFromFutureStateMachine(stateMachine, nextState)
     return [nextState, futureStateMachine];
 }
 
+function stateIdForFuture(fututreStateMachineId, futureStateId)
+{
+    return "_future_+" + fututreStateMachineId + "+" + futureStateId;
+    //return futureStateId;
+}
+
 function fixStateForOldStateMachine(stateFromNewStateMachineToFix, futureStateMachine, expectedStateId, stateMachine)
 {
     var futureStateMachineId = futureStateMachine["state_machine_id"];
-    stateFromNewStateMachineToFix["state_id"] = "_future_+" + futureStateMachineId + "+" + stateFromNewStateMachineToFix["state_id"];
+    stateFromNewStateMachineToFix["state_id"] = stateIdForFuture(futureStateMachineId, stateFromNewStateMachineToFix["state_id"]);
     var track = futureStateMachine["tracks"][stateFromNewStateMachineToFix["track"]];
     stateMachine["tracks"].push(track);
     stateFromNewStateMachineToFix["track"] = stateMachine["tracks"].length - 1;
@@ -613,7 +657,7 @@ function fixStateForOldStateMachine(stateFromNewStateMachineToFix, futureStateMa
         var track = futureStateMachine["tracks"][transitionState["track"]];
         stateMachine["tracks"].push(track);
         transitionState["track"] = stateMachine["tracks"].length - 1;
-        transitionState["state_id"] = "_future_+" + futureStateMachineId + "+" + transitionState["state_id"];
+        transitionState["state_id"] = stateIdForFuture(futureStateMachineId , transitionState["state_id"]);
 
         stateMachine["states"].push(transitionState);
         stateFromNewStateMachineToFix["transitions"][key]["state_index"] = stateMachine["states"].length - 1;
