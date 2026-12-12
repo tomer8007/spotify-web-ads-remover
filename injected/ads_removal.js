@@ -51,6 +51,13 @@ window.fetch = function(url, init)
         }
 
         var requestedStateRef = structuredClone(request["state_ref"]);
+        if (requestedStateRef == null || requestedStateRef["state_id"] == null)
+        {
+            // Some /state updates (e.g. video_visibility_changed) carry no
+            // state reference. Pass them through untouched instead of
+            // throwing on requestedStateRef["state_id"] below.
+            return originalFetch.call(window, url, init);
+        }
         lastRequestedStateRef = structuredClone(requestedStateRef);
 
         if (requestedStateRef["state_id"].includes("future_"))
@@ -178,7 +185,7 @@ wsHook.after = function(messageEvent, url)
                     // TODO: it's possible that payload["prev_state_ref"] will be different that the current state machine, states will be rejected,
                     //       which will cause Spotify to request /state_conflict. see _rejectState(). Is it our fault?
 
-                    if (lastRequestedStateRef && payload["prev_state_ref"]["state_id"] != lastRequestedStateRef["state_id"])
+                    if (lastRequestedStateRef && payload["prev_state_ref"] && payload["prev_state_ref"]["state_id"] != lastRequestedStateRef["state_id"])
                     {
                         debugger;
                         // Satisfy Spotify's flow in _replaceState (to not get state reject):
@@ -245,7 +252,12 @@ function onStatesFetchResponseReceived(url, init, responseBody, requestedStateRe
     var requestBody = init.body;
     var request = JSON.parse(requestBody);
 
-    var originalJsonPromise = responseBody.json();
+    // Clone before consuming: the player may read the body via text()
+    // rather than json(). Consuming the original body here would leave
+    // nothing for the player to read, so it would never adopt the
+    // updated state reference from the response.
+    var originalTextPromise = responseBody.clone().text();
+    var originalJsonPromise = originalTextPromise.then(function(text) { return text ? JSON.parse(text) : null; });
     responseBody.json = function(request)
     {
         var promise = async function() {
@@ -306,7 +318,7 @@ function onStatesFetchResponseReceived(url, init, responseBody, requestedStateRe
                         // TODO: it's possible that data["commands"][key]["prev_state_ref"] will be different that the current state machine, states will be rejected,
                         //       which will cause Spotify to request /state_conflict. see _rejectState(). Is it our fault?
 
-                        if (lastRequestedStateRef && payload["prev_state_ref"]["state_id"] != requestedStateRef["state_id"])
+                        if (lastRequestedStateRef && payload["prev_state_ref"] && payload["prev_state_ref"]["state_id"] != requestedStateRef["state_id"])
                         {
                             // Satisfy Spotify's flow in _replaceState (to not get state reject):
                             // if (!this._isCurrentStateRef(t.prev_state_ref))
@@ -337,7 +349,15 @@ function onStatesFetchResponseReceived(url, init, responseBody, requestedStateRe
         return statesManipuationQueue.enqueue(promise, null);
 
     }.bind(this, request);
-    
+
+    var manipulatedJson = responseBody.json;
+    responseBody.text = function()
+    {
+        return manipulatedJson.call(responseBody)
+            .then(function(data) { return data == null ? "" : JSON.stringify(data); })
+            .catch(function() { return originalTextPromise; });
+    };
+
     return responseBody;
 }
 
