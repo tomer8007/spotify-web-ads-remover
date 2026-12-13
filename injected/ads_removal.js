@@ -328,7 +328,7 @@ function onStatesFetchResponseReceived(url, init, responseBody, requestedStateRe
                             data["commands"][key]["prev_state_ref"]["state_machine_id"] = requestedStateRef["state_machine_id"];
                         }
 
-                        data["commands"][key]["state_machine"] = await manipulateStateMachine(stateMachine, currentStateIndex, true, "state_conflict_replace_state_command", requestedStateRef);
+                        data["commands"][key]["state_machine"] = await manipulateStateMachine(stateMachine, currentStateIndex, true, "state_conflict_replace_state_command");
             
                     }                    
                 }
