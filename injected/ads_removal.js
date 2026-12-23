@@ -69,9 +69,9 @@ window.fetch = function(url, init)
         {
             console.log("SpotiAds: Changing Spotify's states request to reflect future state machine");
 
-            var server = resolveFutureState(requestedStateRef.state_machine_id, requestedStateRef.state_id);
-            request.state_ref.state_id = server.state_id;
-            request.state_ref.state_machine_id = server.state_machine_id;
+            var futureState = resolveFutureState(requestedStateRef.state_machine_id, requestedStateRef.state_id);
+            request.state_ref.state_id = futureState.state_id;
+            request.state_ref.state_machine_id = futureState.state_machine_id;
 
             init.body = JSON.stringify(request);
         }
@@ -741,9 +741,9 @@ async function getStates(stateMachineId, startingStateId, maxRetries = 3)
     {
         console.log("SpotiAds: getStates: changing request to reflect future state machine");
 
-        var server = resolveFutureState(stateMachineId, startingStateId);
-        stateMachineId = server.state_machine_id;
-        startingStateId = server.state_id;
+        var futureState = resolveFutureState(stateMachineId, startingStateId);
+        stateMachineId = futureState.state_machine_id;
+        startingStateId = futureState.state_id;
     }
 
     var statesUrl = "https://spclient.wg.spotify.com/track-playback/v1/devices/" + deviceId + "/state";
