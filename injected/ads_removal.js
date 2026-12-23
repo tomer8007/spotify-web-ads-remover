@@ -26,6 +26,10 @@ var statesManipuationQueue = new PromiseQueue();
 var lastRequestedStateRef = {};
 var lastReceivedStateMachine = {};
 
+// The player keeps the _future_ ID after a skip. Spotify can return a new
+// machine and state for the same song while that ID still points to the first one.
+var updatedFutureStates = new Map();
+
 //
 // Hook the fetch() function.
 //
@@ -58,17 +62,16 @@ window.fetch = function(url, init)
             // throwing on requestedStateRef["state_id"] below.
             return originalFetch.call(window, url, init);
         }
-        lastRequestedStateRef = structuredClone(requestedStateRef);
+        if (request.debug_source != "track_data_finalized")
+            lastRequestedStateRef = structuredClone(requestedStateRef);
 
         if (requestedStateRef["state_id"].includes("future_"))
         {
             console.log("SpotiAds: Changing Spotify's states request to reflect future state machine");
 
-            var stateMachineId = request["state_ref"]["state_id"].split("+")[1];
-            var stateId = request["state_ref"]["state_id"].split("+")[2];
-
-            request["state_ref"]["state_id"] = stateId;
-            request["state_ref"]["state_machine_id"] = stateMachineId;
+            var futureState = resolveFutureState(requestedStateRef.state_machine_id, requestedStateRef.state_id);
+            request.state_ref.state_id = futureState.state_id;
+            request.state_ref.state_machine_id = futureState.state_machine_id;
 
             init.body = JSON.stringify(request);
         }
@@ -185,7 +188,8 @@ wsHook.after = function(messageEvent, url)
                     // TODO: it's possible that payload["prev_state_ref"] will be different that the current state machine, states will be rejected,
                     //       which will cause Spotify to request /state_conflict. see _rejectState(). Is it our fault?
 
-                    if (lastRequestedStateRef && payload["prev_state_ref"] && payload["prev_state_ref"]["state_id"] != lastRequestedStateRef["state_id"])
+                    if (payload.prev_state_ref && lastRequestedStateRef.state_id &&
+                        payload.prev_state_ref.state_id != lastRequestedStateRef.state_id && matchesPreviousState(payload.prev_state_ref))
                     {
                         debugger;
                         // Satisfy Spotify's flow in _replaceState (to not get state reject):
@@ -278,7 +282,28 @@ function onStatesFetchResponseReceived(url, init, responseBody, requestedStateRe
                 var currentStateIndex = updatedStateRef["state_index"];
                 var debug_source = request["debug_source"];
     
+                // The player keeps the _future_ alias, but Spotify expects the latest server IDs on Pause.
+                // Capture them before manipulateStateMachine restores the alias.
+                var machineId = stateMachine.state_machine_id;
+                var current = stateMachine.states[currentStateIndex];
+                var stateId = current.state_id;
+                // A late track_data_finalized can still refer to the previous song.
+                var shouldCacheFutureState = debug_source != "track_data_finalized" &&
+                    requestedStateRef?.state_id?.startsWith("_future_+") &&
+                    stateMachine.tracks[current.track]?.metadata?.uri?.startsWith("spotify:track:");
+
                 data["state_machine"] = await manipulateStateMachine(stateMachine, currentStateIndex, false, debug_source, requestedStateRef);
+
+                // If ad removal switched machines, the captured IDs no longer apply.
+                if (shouldCacheFutureState && data.state_machine.state_machine_id === machineId)
+                {
+                    var key = futureStateKey(machineId, requestedStateRef.state_id);
+                    updatedFutureStates.delete(key);
+                    updatedFutureStates.set(key, {state_machine_id: machineId, state_id: stateId,
+                        paused: updatedStateRef.paused ?? requestedStateRef.paused});
+                    if (updatedFutureStates.size > 64)
+                        updatedFutureStates.delete(updatedFutureStates.keys().next().value);
+                }
 
                 // if (debug_source == "modify_current_state")
                 // {
@@ -716,8 +741,9 @@ async function getStates(stateMachineId, startingStateId, maxRetries = 3)
     {
         console.log("SpotiAds: getStates: changing request to reflect future state machine");
 
-        stateMachineId = startingStateId.split("+")[1];
-        startingStateId = startingStateId.split("+")[2];
+        var futureState = resolveFutureState(stateMachineId, startingStateId);
+        stateMachineId = futureState.state_machine_id;
+        startingStateId = futureState.state_id;
     }
 
     var statesUrl = "https://spclient.wg.spotify.com/track-playback/v1/devices/" + deviceId + "/state";
@@ -1154,3 +1180,26 @@ function startObserving()
 //     }
 //     accessToken = resultJson["accessToken"];
 // }
+
+function futureStateKey(machineId, stateId)
+{
+    return JSON.stringify([machineId, stateId]);
+}
+
+function resolveFutureState(machineId, stateId)
+{
+    var updated = updatedFutureStates.get(futureStateKey(machineId, stateId));
+    if (updated) return updated;
+    var parts = stateId.split("+");
+    return {state_machine_id: parts[1], state_id: parts[2]};
+}
+
+function matchesPreviousState(previous)
+{
+    var alias = lastRequestedStateRef.state_id;
+    var machine = lastReceivedStateMachine.state_machine_id;
+    var updated = updatedFutureStates.get(futureStateKey(machine, alias));
+    if (!updated) return !updatedFutureStates.has(futureStateKey(previous.state_machine_id, alias));
+    return previous.state_machine_id === machine && previous.state_id === updated.state_id &&
+        previous.paused === updated.paused;
+}
