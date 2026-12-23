@@ -285,12 +285,12 @@ function onStatesFetchResponseReceived(url, init, responseBody, requestedStateRe
                 // The player keeps the _future_ alias, but Spotify expects the latest server IDs on Pause.
                 // Capture them before manipulateStateMachine restores the alias.
                 var machineId = stateMachine.state_machine_id;
-                var current = stateMachine.states[currentStateIndex];
-                var stateId = current.state_id;
+                var currentState = stateMachine.states[currentStateIndex];
+                var stateId = currentState.state_id;
                 // A late track_data_finalized can still refer to the previous song.
                 var shouldCacheFutureState = debug_source != "track_data_finalized" &&
                     requestedStateRef?.state_id?.startsWith("_future_+") &&
-                    stateMachine.tracks[current.track]?.metadata?.uri?.startsWith("spotify:track:");
+                    stateMachine.tracks[currentState.track]?.metadata?.uri?.startsWith("spotify:track:");
 
                 data["state_machine"] = await manipulateStateMachine(stateMachine, currentStateIndex, false, debug_source, requestedStateRef);
 
